@@ -1,14 +1,18 @@
 """Generate a fully synthetic demo corpus for qupath-corpus-builder.
 
 Creates fake "slide" images (textured background + roughly tubule-shaped
-blobs) and matching QuPath-format JSON annotations (manually labelled PCT/DCT
-polygons), then runs the builder end-to-end.  No real histology anywhere: this
+blobs) and matching QuPath GeoJSON annotations -- the same format QuPath writes
+from File > Export objects as GeoJSON -- with manually labelled PCT/DCT
+polygons, then runs the builder end-to-end.  No real histology anywhere: this
 exercises the exact pipeline shape users will run on their own data.
 
-    python scripts/make_demo.py [--n-slides 3] [--out demo-data/output]
+    qupath-corpus-demo [--n-slides 3] [--out demo-data/output]
 
-Outputs: a scratch tree with images/, jsons/, and the built corpus
-(images/labels slide pairs) mirroring the builder's own output structure.
+Outputs (under --out):
+    raw_images/slide_01.png ...      synthetic "slides"
+    annotations/slide_01.geojson ... matching QuPath GeoJSON exports
+    corpus/images/slide_01.png ...   built RGB training images
+    corpus/labels/slide_01.png ...   built label maps (0 bg, 1 PCT, 2 DCT)
 """
 
 import argparse
@@ -55,29 +59,39 @@ def make_fake_slide(r, height=200, width=260, n_tubules=8):
     return img, polys
 
 
-def write_qupath_json(path, polys):
-    elements = []
+def write_qupath_geojson(path, polys):
+    """Write polygons the way QuPath's 'Export objects as GeoJSON' does."""
+    colors = {"PCT": [150, 90, 190], "DCT": [120, 140, 170]}
+    features = []
     for pts, label in polys:
-        elements.append({
-            "closed": True, "type": "polyline",
-            "points": [[float(x), float(y), 0.0] for x, y in pts],
-            "label": {"value": label},
+        ring = [[float(x), float(y)] for x, y in pts]
+        ring.append(ring[0])                       # GeoJSON rings are closed
+        features.append({
+            "type": "Feature",
+            "geometry": {"type": "Polygon", "coordinates": [ring]},
+            "properties": {
+                "objectType": "annotation",
+                "classification": {"name": label, "color": colors[label]},
+            },
         })
-    with open(path, "w") as f:
-        json.dump({"annotation": {"elements": elements}}, f)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"type": "FeatureCollection", "features": features}, f)
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--n-slides", type=int, default=3)
-    ap.add_argument("--out", default="demo-data/output")
-    ap.add_argument("--force", action="store_true")
-    args = ap.parse_args()
+    ap.add_argument("--n-slides", type=int, default=3,
+                    help="number of synthetic slides (default: 3)")
+    ap.add_argument("--out", default="demo-data/output",
+                    help="output directory (default: demo-data/output)")
+    ap.add_argument("--force", action="store_true",
+                    help="regenerate slides and rebuild the corpus")
+    args = ap.parse_args(argv)
 
     root = args.out
     img_dir = os.path.join(root, "raw_images")
-    json_dir = os.path.join(root, "jsons")
+    json_dir = os.path.join(root, "annotations")
     corpus = os.path.join(root, "corpus")
     for d in (img_dir, json_dir, corpus):
         os.makedirs(d, exist_ok=True)
@@ -90,18 +104,22 @@ def main():
         for s in range(args.n_slides):
             r = _rng(1000 + s)
             img, polys = make_fake_slide(r)
-            cv2.imwrite(os.path.join(img_dir, f"{s + 1}_synthetic.png"), img)
-            write_qupath_json(os.path.join(json_dir, f"tubules_{s + 1}.json"),
-                              polys)
+            stem = f"slide_{s + 1:02d}"
+            cv2.imwrite(os.path.join(img_dir, f"{stem}.png"), img)
+            write_qupath_geojson(os.path.join(json_dir, f"{stem}.geojson"),
+                                 polys)
         print(f"wrote {args.n_slides} synthetic slide+JSON pairs to {root}")
 
     print("running builder...")
     from qupath_corpus.build_corpus import main as build_main
-    code = build_main([
-        "--json-dir", json_dir,
-        "--image-dir", img_dir,
-        "--out", corpus,
-    ])
+    cmd = ["--json-dir", json_dir, "--image-dir", img_dir, "--out", corpus,
+           "--classes", "PCT", "DCT", "--source-um-px", "0.27"]
+    if args.force:
+        cmd.append("--force")
+    code = build_main(cmd)
+    if code == 0:
+        print(f"\ndone. Training pairs are in {os.path.join(corpus, 'images')} "
+              f"and {os.path.join(corpus, 'labels')}.")
     return code
 
 
